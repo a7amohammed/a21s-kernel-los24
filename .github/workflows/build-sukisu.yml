@@ -62,7 +62,7 @@ jobs:
             exit 1
           fi
           {
-            echo 'CONFIG_LOCALVERSION="-By-@Mohammed_a21s_Legend In Telegram"'
+            echo 'CONFIG_LOCALVERSION="-By-@Mohammed_a21s_Legend"'
             echo "CONFIG_KSU=y"
             echo "CONFIG_KALLSYMS=y"
             echo "CONFIG_KALLSYMS_ALL=y"
