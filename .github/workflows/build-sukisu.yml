@@ -11,10 +11,16 @@ on:
         description: "Enable KernelPatch Modules (CONFIG_KPM)"
         type: boolean
         default: false
+      localversion:
+        description: "Custom LOCALVERSION tag (no spaces, keep short)"
+        required: true
+        default: "-By-@Mohammed_a21s_Legend"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
     steps:
       - name: Free runner disk space
         run: |
@@ -31,7 +37,7 @@ jobs:
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: a21s-los24-sukisu-${{ inputs.enable_kpm }}
+          key: a21s-los24-sukisu-${{ inputs.enable_kpm }}-${{ inputs.defconfig }}
           max-size: 2G
 
       - name: Clone AOSP Clang 12.0.5 (clang-r416183b)
@@ -39,54 +45,72 @@ jobs:
           git clone --depth=1 \
             "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git" \
             "$HOME/clang"
+          "$HOME/clang/bin/clang" --version | head -n 1
 
       - name: Clone Exynos 850 4.19.325 kernel tree
         run: |
           git clone --depth=1 \
             "https://github.com/samsungexynos850/android_kernel_samsung_exynos850.git" \
             kernel
+          git -C kernel log -1 --oneline
 
       - name: Integrate SukiSU-Nova (builtin branch)
         working-directory: kernel
         run: |
+          set -euo pipefail
           curl -fLSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
             | bash -s builtin
 
-      - name: Configure defconfig
+      - name: Configure defconfig & verify flags
         working-directory: kernel
+        env:
+          KBUILD_BUILD_USER: "Mohammed_a21s_Legend"
+          KBUILD_BUILD_HOST: "Telegram"
         run: |
+          set -euo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+
           DEFCONFIG="arch/arm64/configs/${{ inputs.defconfig }}"
           if [ ! -f "$DEFCONFIG" ]; then
+            echo "::error::Defconfig not found: $DEFCONFIG"
             echo "Available a21s/exynos850 defconfigs:"
-            ls arch/arm64/configs/ | grep -iE 'a21|850'
+            ls arch/arm64/configs/ | grep -iE 'a21|850' || true
             exit 1
           fi
+
+          # Append custom branding & SukiSU flags
           {
-            echo 'CONFIG_LOCALVERSION="-By-@Mohammed_a21s_Legend"'
+            echo ""
+            echo "CONFIG_LOCALVERSION=\"${{ inputs.localversion }}\""
+            echo "# CONFIG_LOCALVERSION_AUTO is not set"
             echo "CONFIG_KSU=y"
             echo "CONFIG_KALLSYMS=y"
             echo "CONFIG_KALLSYMS_ALL=y"
             if [ "${{ inputs.enable_kpm }}" = "true" ]; then
               echo "CONFIG_KPM=y"
+            else
+              echo "# CONFIG_KPM is not set"
             fi
           } >> "$DEFCONFIG"
 
-      - name: Compile Image
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            "${{ inputs.defconfig }}" olddefconfig
+
+          echo "=== Verifying final flags in out/.config ==="
+          grep -E '^(CONFIG_KSU|CONFIG_KPM|CONFIG_KALLSYMS|CONFIG_LOCALVERSION)' out/.config || true
+
+      - name: Compile Kernel Image
         working-directory: kernel
         env:
           KBUILD_BUILD_USER: "Mohammed_a21s_Legend"
           KBUILD_BUILD_HOST: "Telegram"
           USE_CCACHE: "1"
         run: |
+          set -euo pipefail
           export PATH="$HOME/clang/bin:$PATH"
-          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CC="ccache clang" \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            "${{ inputs.defconfig }}"
-
-          echo "=== Verifying KSU flags in out/.config ==="
-          grep -E 'CONFIG_KSU|CONFIG_KPM|CONFIG_KALLSYMS|CONFIG_LOCALVERSION' out/.config || true
 
           make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC="ccache clang" \
@@ -94,20 +118,49 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- \
             Image
 
+          echo "=== Generated Kernel Release String ==="
+          cat out/include/generated/utsrelease.h
+          ls -lh out/arch/arm64/boot/Image
+
       - name: Package AnyKernel3 zip
         run: |
-          test -f kernel/out/arch/arm64/boot/Image || { echo "Error: Image not found!"; exit 1; }
+          set -euo pipefail
+          IMAGE="kernel/out/arch/arm64/boot/Image"
+          test -f "$IMAGE" || { echo "::error::Kernel Image not found!"; exit 1; }
+
           git clone --depth=1 "https://github.com/osm0sis/AnyKernel3.git" AnyKernel3
           rm -rf AnyKernel3/.git AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
-          cp kernel/out/arch/arm64/boot/Image AnyKernel3/Imagesed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
-          sed -i 's|^block=.*|block=/dev/block/by-name/boot;|gI' AnyKernel3/anykernel.sh
+          cp "$IMAGE" AnyKernel3/Image
+
+          # Configure anykernel.sh explicitly for Galaxy A21s (/dev/block/mmcblk0p18)
+          sed -i 's|^do\.devicecheck=.*|do.devicecheck=0|g' AnyKernel3/anykernel.sh
+          sed -i 's|^BLOCK=.*|BLOCK=/dev/block/mmcblk0p18;|gI' AnyKernel3/anykernel.sh
           sed -i 's|^is_slot_device=.*|is_slot_device=0;|gI' AnyKernel3/anykernel.sh
-          grep -iE '^(do\.devicecheck|block|is_slot_device)=' AnyKernel3/anykernel.sh
+          sed -i 's|^ramdisk_compression=.*|ramdisk_compression=auto;|gI' AnyKernel3/anykernel.sh
+          sed -i 's|^kernel\.string=.*|kernel.string=A21s LOS24 SukiSU-Nova by @Mohammed_a21s_Legend|g' AnyKernel3/anykernel.sh
+
+          echo "=== Verifying AnyKernel3 config ==="
+          grep -iE '^(kernel\.string|do\.devicecheck|block|is_slot_device|ramdisk_compression)=' AnyKernel3/anykernel.sh
+
+          # Add build info inside the zip
+          {
+            echo "Kernel: $(cat kernel/out/include/generated/utsrelease.h)"
+            echo "Device: Samsung Galaxy A21s (Exynos 850)"
+            echo "Partition: /dev/block/mmcblk0p18"
+            echo "Defconfig: ${{ inputs.defconfig }}"
+            echo "KPM Enabled: ${{ inputs.enable_kpm }}"
+            echo "Commit: $(git -C kernel rev-parse --short HEAD)"
+            echo "Built by: Mohammed_a21s_Legend (Telegram)"
+            echo "Build Date (UTC): $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          } > AnyKernel3/BUILD_INFO.txt
+
           cd AnyKernel3
           zip -r9 ../A21s-LOS24-SukiSU-by-Mohammed-Hani-AnyKernel3.zip .
+          ls -lh ../A21s-LOS24-SukiSU-by-Mohammed-Hani-AnyKernel3.zip
 
       - name: Upload AnyKernel3 artifact
         uses: actions/upload-artifact@v4
         with:
           name: A21s-LOS24-SukiSU-by-Mohammed-Hani-AnyKernel3
           path: A21s-LOS24-SukiSU-by-Mohammed-Hani-AnyKernel3.zip
+          retention-days: 30
