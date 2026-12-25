@@ -6,7 +6,7 @@ on:
       defconfig:
         description: "Defconfig inside arch/arm64/configs/"
         required: true
-        default: "exynos850-a21s_defconfig"
+        default: "exynos850-a21snsxx_defconfig"
       enable_kpm:
         description: "Enable KernelPatch Modules (CONFIG_KPM)"
         type: boolean
