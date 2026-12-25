@@ -42,11 +42,9 @@ jobs:
 
       - name: Clone Exynos 850 4.19.325 kernel tree
         run: |
-          git init kernel
-          cd kernel
-          git remote add origin "https://github.com/samsungexynos850/android_kernel_samsung_exynos850.git"
-          git fetch --depth=1 origin b8c71b7aecec
-          git checkout FETCH_HEAD
+          git clone --depth=1 \
+            "https://github.com/samsungexynos850/android_kernel_samsung_exynos850.git" \
+            kernel
 
       - name: Integrate SukiSU-Nova (builtin branch)
         working-directory: kernel
