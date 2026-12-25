@@ -24,8 +24,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential cpio curl flex git libssl-dev \
+            bc bison build-essential ccache cpio curl flex git libssl-dev \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
             python3 rsync unzip xz-utils zip
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: a21s-los24-sukisu-${{ inputs.enable_kpm }}
+          max-size: 2G
 
       - name: Clone AOSP Clang 12.0.5 (clang-r416183b)
         run: |
@@ -44,7 +51,7 @@ jobs:
       - name: Integrate SukiSU-Nova (builtin branch)
         working-directory: kernel
         run: |
-          curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
+          curl -fLSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
             | bash -s builtin
 
       - name: Configure defconfig
@@ -70,19 +77,28 @@ jobs:
         working-directory: kernel
         env:
           KBUILD_BUILD_USER: "Mohammed-Hani"
+          KBUILD_BUILD_HOST: "GitHub-Actions"
+          USE_CCACHE: "1"
         run: |
           export PATH="$HOME/clang/bin:$PATH"
           make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             "${{ inputs.defconfig }}"
+
+          echo "=== Verifying KSU flags in out/.config ==="
+          grep -E 'CONFIG_KSU|CONFIG_KPM|CONFIG_KALLSYMS' out/.config || true
+
           make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             Image
 
       - name: Package AnyKernel3 zip
         run: |
+          test -f kernel/out/arch/arm64/boot/Image || { echo "Error: Image not found!"; exit 1; }
           git clone --depth=1 "https://github.com/osm0sis/AnyKernel3.git" AnyKernel3
           rm -rf AnyKernel3/.git AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
           cp kernel/out/arch/arm64/boot/Image AnyKernel3/Image
