@@ -64,7 +64,7 @@ jobs:
             exit 1
           fi
           {
-            echo 'CONFIG_LOCALVERSION="-by-Mohammed-Hani"'
+            echo 'CONFIG_LOCALVERSION="-By-@Mohammed_a21s_Legend In Telegram"'
             echo "CONFIG_KSU=y"
             echo "CONFIG_KALLSYMS=y"
             echo "CONFIG_KALLSYMS_ALL=y"
@@ -76,8 +76,8 @@ jobs:
       - name: Compile Image
         working-directory: kernel
         env:
-          KBUILD_BUILD_USER: "Mohammed-Hani"
-          KBUILD_BUILD_HOST: "GitHub-Actions"
+          KBUILD_BUILD_USER: "Mohammed_a21s_Legend"
+          KBUILD_BUILD_HOST: "Telegram"
           USE_CCACHE: "1"
         run: |
           export PATH="$HOME/clang/bin:$PATH"
@@ -88,7 +88,7 @@ jobs:
             "${{ inputs.defconfig }}"
 
           echo "=== Verifying KSU flags in out/.config ==="
-          grep -E 'CONFIG_KSU|CONFIG_KPM|CONFIG_KALLSYMS' out/.config || true
+          grep -E 'CONFIG_KSU|CONFIG_KPM|CONFIG_KALLSYMS|CONFIG_LOCALVERSION' out/.config || true
 
           make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC="ccache clang" \
