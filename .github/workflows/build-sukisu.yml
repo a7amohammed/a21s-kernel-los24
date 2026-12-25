@@ -30,21 +30,21 @@ jobs:
       - name: Clone AOSP Clang 12.0.5 (clang-r416183b)
         run: |
           git clone --depth=1 \
-            https://github.com \
+            "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git" \
             "$HOME/clang"
 
       - name: Clone Exynos 850 4.19.325 kernel tree
         run: |
           git init kernel
           cd kernel
-          git remote add origin https://github.com
+          git remote add origin "https://github.com/samsungexynos850/android_kernel_samsung_exynos850.git"
           git fetch --depth=1 origin b8c71b7aecec
           git checkout FETCH_HEAD
 
       - name: Integrate SukiSU-Nova (builtin branch)
         working-directory: kernel
         run: |
-          curl -LSs "https://shirkneko.top" \
+          curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
             | bash -s builtin
 
       - name: Configure defconfig
@@ -83,7 +83,7 @@ jobs:
 
       - name: Package AnyKernel3 zip
         run: |
-          git clone --depth=1 https://github.com AnyKernel3
+          git clone --depth=1 "https://github.com/osm0sis/AnyKernel3.git" AnyKernel3
           rm -rf AnyKernel3/.git AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
           cp kernel/out/arch/arm64/boot/Image AnyKernel3/Image
           sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
