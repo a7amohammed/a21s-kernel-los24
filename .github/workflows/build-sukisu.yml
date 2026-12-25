@@ -7,6 +7,10 @@ on:
         description: "Defconfig inside arch/arm64/configs/"
         required: true
         default: "exynos850-a21snsxx_defconfig"
+      enable_root:
+        description: "Add SukiSU root (keep OFF for the first boot test)"
+        type: boolean
+        default: false
       enable_kpm:
         description: "Enable KernelPatch Modules (CONFIG_KPM)"
         type: boolean
@@ -37,7 +41,7 @@ jobs:
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: a21s-los24-sukisu-${{ inputs.enable_kpm }}-${{ inputs.defconfig }}
+          key: a21s-los24-sukisu-${{ inputs.enable_root }}-${{ inputs.enable_kpm }}-${{ inputs.defconfig }}
           max-size: 2G
 
       - name: Clone AOSP Clang 12.0.5 (clang-r416183b)
@@ -55,11 +59,23 @@ jobs:
           git -C kernel log -1 --oneline
 
       - name: Integrate SukiSU-Nova (builtin branch)
+        if: ${{ inputs.enable_root }}
         working-directory: kernel
         run: |
           set -euo pipefail
-          curl -fLSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
-            | bash -s builtin
+          curl -fLSs "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
+            -o /tmp/setup.sh
+          bash /tmp/setup.sh builtin
+          git -C drivers/kernelsu log -1 --oneline
+          if grep -rn 'ksu_handle_' fs kernel security; then
+            echo "::warning::Tree already has manual hooks; check they don't clash"
+          fi
+          echo "=== Options offered by this SukiSU version ==="
+          grep -E '^(menu)?config ' drivers/kernelsu/Kconfig
+          if ! grep -qE '^config KSU_HACK_ARM64_BRANCH_LINK' drivers/kernelsu/Kconfig; then
+            echo "::error::No branch-link hook in this SukiSU version; manual hooks are needed"
+            exit 1
+          fi
 
       - name: Configure defconfig & verify flags
         working-directory: kernel
@@ -83,13 +99,14 @@ jobs:
             echo ""
             echo "CONFIG_LOCALVERSION=\"${{ inputs.localversion }}\""
             echo "# CONFIG_LOCALVERSION_AUTO is not set"
-            echo "CONFIG_KSU=y"
-            echo "CONFIG_KALLSYMS=y"
-            echo "CONFIG_KALLSYMS_ALL=y"
-            if [ "${{ inputs.enable_kpm }}" = "true" ]; then
-              echo "CONFIG_KPM=y"
-            else
-              echo "# CONFIG_KPM is not set"
+            if [ "${{ inputs.enable_root }}" = "true" ]; then
+              echo "CONFIG_KSU=y"
+              echo "CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y"
+              echo "CONFIG_KALLSYMS=y"
+              echo "CONFIG_KALLSYMS_ALL=y"
+              if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+                echo "CONFIG_KPM=y"
+              fi
             fi
           } >> "$DEFCONFIG"
 
@@ -101,6 +118,17 @@ jobs:
 
           echo "=== Verifying final flags in out/.config ==="
           grep -E '^(CONFIG_KSU|CONFIG_KPM|CONFIG_KALLSYMS|CONFIG_LOCALVERSION)' out/.config || true
+          if [ "${{ inputs.enable_root }}" = "true" ]; then
+            for flag in CONFIG_KSU=y CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y; do
+              grep -qx "$flag" out/.config || { echo "::error::$flag was dropped by Kconfig"; exit 1; }
+            done
+          fi
+
+          echo "=== Boot-related settings ==="
+          grep -E '^CONFIG_(UH|RKP|KDP|CFI_CLANG|LTO|MODULES|MODVERSIONS)' out/.config || true
+          if grep -q '=m$' out/.config; then
+            echo "::warning::This config builds modules; a changed version string can stop ROM modules loading"
+          fi
 
       - name: Compile Kernel Image
         working-directory: kernel
@@ -116,6 +144,7 @@ jobs:
             CC="ccache clang" \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
+            LOCALVERSION= \
             Image
 
           echo "=== Generated Kernel Release String ==="
@@ -132,22 +161,35 @@ jobs:
           rm -rf AnyKernel3/.git AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
           cp "$IMAGE" AnyKernel3/Image
 
-          # Configure anykernel.sh explicitly for Galaxy A21s (/dev/block/mmcblk0p18)
-          sed -i 's|^do\.devicecheck=.*|do.devicecheck=0|g' AnyKernel3/anykernel.sh
-          sed -i 's|^BLOCK=.*|BLOCK=/dev/block/mmcblk0p18;|gI' AnyKernel3/anykernel.sh
-          sed -i 's|^is_slot_device=.*|is_slot_device=0;|gI' AnyKernel3/anykernel.sh
-          sed -i 's|^ramdisk_compression=.*|ramdisk_compression=auto;|gI' AnyKernel3/anykernel.sh
-          sed -i 's|^kernel\.string=.*|kernel.string=A21s LOS24 SukiSU-Nova by @Mohammed_a21s_Legend|g' AnyKernel3/anykernel.sh
+          # Own anykernel.sh: replaces only the kernel, leaves the ramdisk alone
+          cat > AnyKernel3/anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=A21s LOS24 SukiSU-Nova by @Mohammed_a21s_Legend
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=a21s
+          '; }
 
-          echo "=== Verifying AnyKernel3 config ==="
-          grep -iE '^(kernel\.string|do\.devicecheck|block|is_slot_device|ramdisk_compression)=' AnyKernel3/anykernel.sh
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
 
           # Add build info inside the zip
           {
             echo "Kernel: $(cat kernel/out/include/generated/utsrelease.h)"
             echo "Device: Samsung Galaxy A21s (Exynos 850)"
-            echo "Partition: /dev/block/mmcblk0p18"
+            echo "Partition: boot"
             echo "Defconfig: ${{ inputs.defconfig }}"
+            echo "Root: ${{ inputs.enable_root }}"
             echo "KPM Enabled: ${{ inputs.enable_kpm }}"
             echo "Commit: $(git -C kernel rev-parse --short HEAD)"
             echo "Built by: Mohammed_a21s_Legend (Telegram)"
