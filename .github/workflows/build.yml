@@ -111,8 +111,18 @@ jobs:
               for m in reversed(hits):
                   i = m.end() if after else m.start()
                   src = src[:i] + block + src[i:]
-              # declaration goes after the last #include at the top of the file
-              last = list(re.finditer(r"^#include .*\n", src[:src.find("SYSCALL_DEFINE")], re.M))[-1].end()
+              # declaration goes after the last #include that is NOT inside any #if block
+              depth, pos, last = 0, 0, None
+              for line in src[:src.find("#ifdef CONFIG_KSU")].splitlines(True):
+                  pos += len(line)
+                  if re.match(r"\s*#\s*if", line):
+                      depth += 1
+                  elif re.match(r"\s*#\s*endif", line):
+                      depth -= 1
+                  elif depth == 0 and re.match(r"\s*#\s*include", line):
+                      last = pos
+              if last is None:
+                  sys.exit(f"::error::{path}: no top-level #include")
               src = src[:last] + f"\n#ifdef CONFIG_KSU\n{decl}\n#endif\n" + src[last:]
               open(path, "w").write(src)
               print(f"{path}: {len(hits)} hook(s)")
@@ -227,12 +237,26 @@ jobs:
       - name: Build Image
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          # compile the patched files first, so hook mistakes fail in minutes
+          make -C kernel -j"$(nproc)" O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            fs/exec.o fs/open.o fs/stat.o fs/read_write.o kernel/reboot.o \
+            drivers/input/input.o drivers/kernelsu/ 2>&1 | tee dist/logs/build.log
           make -C kernel -j"$(nproc)" O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
             Image 2>&1 | tee dist/logs/build.log
           grep -q ' ksu_' out/System.map || { echo "::error::KernelSU not linked"; exit 1; }
           cp out/arch/arm64/boot/Image dist/Image
           sha256sum dist/Image | tee dist/logs/sha256.log
+
+      - name: Show build errors
+        if: failure()
+        run: |
+          if [ -f dist/logs/build.log ]; then
+            grep -n -m15 -B4 -A4 -E "error:|undefined (symbol|reference)|\*\*\* |Killed" dist/logs/build.log || tail -n 80 dist/logs/build.log
+          else
+            echo "build.log not created; check the failed step above"
+          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
