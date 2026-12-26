@@ -1,228 +1,125 @@
-name: Build A21s LOS24 KernelSU-Next Kernel by Mohammed Hani
+name: A21s LOS24 KernelSU-Next (kprobes, raw Image)
+
+# Requires .github/reference/a21s.config = /proc/config.gz from the phone.
+# A successful build does NOT show that the Image boots.
 
 on:
   workflow_dispatch:
     inputs:
-      defconfig:
-        description: "Defconfig inside arch/arm64/configs/"
-        required: true
-        default: "exynos850-a21snsxx_defconfig"
-      kernel_branch:
-        description: "Branch of samsungexynos850/android_kernel_samsung_exynos850"
-        required: true
-        default: "lineage-24.0"
-      ksun_ref:
-        description: "KernelSU-Next branch or tag (use legacy for 4.19 non-GKI)"
+      ksu_ref:
+        description: "KernelSU-Next branch, tag or commit"
         required: true
         default: "legacy"
-      enable_root:
-        description: "Integrate KernelSU-Next (legacy)"
-        type: boolean
-        default: true
-      localversion:
-        description: "Custom LOCALVERSION tag (no spaces, keep short)"
-        required: true
-        default: "-By-@Mohammed_a21s_Legend"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  KERNEL_REPO: LineageOS/android_kernel_samsung_exynos850
+  KERNEL_SHORT: e07908db0c4b
+  EXPECTED_RELEASE: 4.19.325-ge07908db0c4b
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/e7a1fa9e953f2d3ffba29f1436e9124977df813c/clang-r596125.tar.gz
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-
-    env:
-      DEFCONFIG_NAME: ${{ inputs.defconfig }}
-      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
-      KSUN_REF: ${{ inputs.ksun_ref }}
-      LOCALVERSION_TAG: ${{ inputs.localversion }}
-      ENABLE_ROOT: ${{ inputs.enable_root }}
-
     steps:
-      - name: Checkout workflow repository (for patches)
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+          persist-credentials: false
 
-      - name: Free runner disk space
+      - name: Check phone config
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          mkdir -p dist/logs
+          test -f repo/.github/reference/a21s.config \
+            || { echo "::error::Add .github/reference/a21s.config"; exit 1; }
 
-      - name: Install build packages
+      - name: Install packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl flex git libssl-dev \
-            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
-            python3 rsync unzip xz-utils zip
+            bc bison build-essential cpio curl flex git jq libssl-dev libelf-dev \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu python3 xz-utils
 
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: a21s-los24-ksun-${{ inputs.enable_root }}-${{ inputs.ksun_ref }}-${{ inputs.defconfig }}
-          max-size: 2G
-
-      - name: Clone AOSP Clang 12.0.5 (clang-r416183b)
+      - name: Fetch toolchain (same compiler as the ROM)
         run: |
-          git clone --depth=1 \
-            "https://github.com" \
-            "$HOME/clang"
-          "$HOME/clang/bin/clang" --version | head -n 1
+          mkdir clang
+          curl -fLsS --retry 3 "$CLANG_URL" | tar -xz -C clang
+          clang/bin/clang --version | tee dist/logs/clang.log
+          grep -F 15071444 dist/logs/clang.log
+          grep -F r596125 dist/logs/clang.log
+          grep -F de03d430485c884861198b25459851f429cbdbad dist/logs/clang.log
 
-      - name: Clone Exynos 850 4.19.325 kernel tree
-        run: |
-          set -euo pipefail
-          git clone --depth=1 --branch "$KERNEL_BRANCH" \
-            "https://github.com" \
-            kernel
-          git -C kernel log -1 --oneline
-
-          V=$(awk '/^VERSION =/{print $3}' kernel/Makefile)
-          P=$(awk '/^PATCHLEVEL =/{print $3}' kernel/Makefile)
-          S=$(awk '/^SUBLEVEL =/{print $3}' kernel/Makefile)
-          echo "Tree version: ${V}.${P}.${S}"
-          if [ "${V}.${P}" != "4.19" ]; then
-            echo "::error::Expected a 4.19 tree, found ${V}.${P}.${S}."
-            exit 1
-          fi
-
-      - name: Run KernelSU-Next setup.sh inside kernel tree
-        if: ${{ inputs.enable_root }}
-        working-directory: kernel
-        run: |
-          set -euo pipefail
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" \
-            | bash -s "$KSUN_REF"
-
-          ACTUAL_BRANCH=$(git -C KernelSU-Next rev-parse --abbrev-ref HEAD)
-          echo "KernelSU-Next checked out: ${ACTUAL_BRANCH} ($(git -C KernelSU-Next rev-parse --short HEAD))"
-          if [ "$ACTUAL_BRANCH" != "$KSUN_REF" ]; then
-            git -C KernelSU-Next fetch origin "$KSUN_REF"
-            git -C KernelSU-Next checkout "$KSUN_REF"
-          fi
-
-          test -L drivers/kernelsu
-          test -f drivers/kernelsu/Kconfig
-          grep -q 'kernelsu' drivers/Makefile
-          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-
-      - name: Apply manual hook patch (required for non-kprobe 4.19)
-        if: ${{ inputs.enable_root }}
-        working-directory: kernel
-        run: |
-          set -euo pipefail
-          PATCH_FILE="$GITHUB_WORKSPACE/.github/patches/ksun-manual-hooks.patch"
-          if [ -f "$PATCH_FILE" ]; then
-            git apply --check "$PATCH_FILE"
-            git apply "$PATCH_FILE"
-            echo "Applied $PATCH_FILE"
-          else
-            echo "::error::Missing $PATCH_FILE. KernelSU-Next legacy requires manual syscall hooks (and path_umount backport) on 4.19 with kprobes disabled."
-            exit 1
-          fi
-
-      - name: Configure defconfig and audit effective flags
-        working-directory: kernel
+      - name: Fetch the ROM's kernel commit
         env:
-          KBUILD_BUILD_USER: "Mohammed_a21s_Legend"
-          KBUILD_BUILD_HOST: "Telegram"
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          export PATH="$HOME/clang/bin:$PATH"
+          SHA=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$KERNEL_REPO/commits/$KERNEL_SHORT" | jq -r .sha)
+          [[ "$SHA" == "$KERNEL_SHORT"* ]]
+          git init -q kernel
+          git -C kernel fetch --depth=1 "https://github.com/$KERNEL_REPO.git" "$SHA"
+          git -C kernel checkout -q --detach FETCH_HEAD
+          echo "kernel=$SHA" | tee dist/logs/provenance.log
 
-          DEFCONFIG="arch/arm64/configs/${DEFCONFIG_NAME}"
-          if [ ! -f "$DEFCONFIG" ]; then
-            echo "::error::Defconfig not found: $DEFCONFIG"
-            ls arch/arm64/configs/ | grep -iE 'a21|850' || true
-            exit 1
-          fi
-
-          {
-            echo ""
-            echo "CONFIG_LOCALVERSION=\"${LOCALVERSION_TAG}\""
-            echo "# CONFIG_LOCALVERSION_AUTO is not set"
-            if [ "$ENABLE_ROOT" = "true" ]; then
-              echo "CONFIG_KSU=y"
-              echo "CONFIG_KSU_MANUAL_HOOK=y"
-              echo "CONFIG_OVERLAY_FS=y"
-              echo "CONFIG_KALLSYMS=y"
-              echo "CONFIG_KALLSYMS_ALL=y"
-              echo "# CONFIG_KPROBES is not set"
-              echo "# CONFIG_HAVE_KPROBES is not set"
-              echo "# CONFIG_KPROBE_EVENTS is not set"
-            fi
-          } >> "$DEFCONFIG"
-
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CC="ccache clang" \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            "$DEFCONFIG_NAME" olddefconfig
-
-          if [ "$ENABLE_ROOT" = "true" ]; then
-            grep -qx 'CONFIG_KSU=y' out/.config
-            grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' out/.config
-            if grep -qx 'CONFIG_KPROBES=y' out/.config; then
-              echo "::error::CONFIG_KPROBES=y is still active; disable it when using KernelSU-Next legacy manual hooks."
-              exit 1
-            fi
-          fi
-
-      - name: Compile Kernel Image
-        working-directory: kernel
+      - name: Add KernelSU-Next
         env:
-          KBUILD_BUILD_USER: "Mohammed_a21s_Legend"
-          KBUILD_BUILD_HOST: "Telegram"
-          USE_CCACHE: "1"
+          KSU_REF: ${{ inputs.ksu_ref }}
         run: |
-          set -euo pipefail
-          export PATH="$HOME/clang/bin:$PATH"
+          cd kernel
+          git clone https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          git -C KernelSU-Next checkout -q "$KSU_REF"
+          echo "ksu=$(git -C KernelSU-Next rev-parse HEAD)" | tee -a ../dist/logs/provenance.log
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          # keep the stock release string (no "-dirty" from the edits above)
+          echo "-g$KERNEL_SHORT" > .scmversion
 
-          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CC="ccache clang" \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            Image
-
-          cat out/include/generated/utsrelease.h
-          ls -lh out/arch/arm64/boot/Image
-
-      - name: Verify KernelSU-Next was actually linked in
-        if: ${{ inputs.enable_root }}
-        working-directory: kernel
+      - name: Configure from the phone's config
         run: |
-          set -euo pipefail
-          test -f out/System.map
-          HITS=$(grep -cE ' (ksu_handle_|ksu_core_|ksu_sucompat)' out/System.map || true)
-          echo "KernelSU-Next symbol hits in System.map: $HITS"
-          grep -E ' (ksu_handle_execveat|ksu_handle_sys_reboot|ksu_core_init)' out/System.map || true
-          if [ "$HITS" -lt 1 ]; then
-            echo "::error::No KernelSU-Next symbols found in System.map."
-            exit 1
-          fi
-
-      - name: Collect build output
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          cp kernel/out/arch/arm64/boot/Image dist/Image
-          cp kernel/out/.config dist/config.txt
-          cp kernel/out/include/generated/utsrelease.h dist/utsrelease.h
-          cp kernel/out/System.map dist/System.map
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          MK=(make -C kernel O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1
+              CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-)
+          mkdir -p out
+          cp repo/.github/reference/a21s.config out/.config
+          kernel/scripts/config --file out/.config -e KSU -e KSU_KPROBES_HOOK
           {
-            echo "Kernel: $(cat kernel/out/include/generated/utsrelease.h)"
-            echo "Device: Samsung Galaxy A21s (Exynos 850, non-GKI)"
-            echo "Kernel tree: samsungexynos850/android_kernel_samsung_exynos850@$(git -C kernel rev-parse --short HEAD)"
-            echo "KernelSU-Next ref: ${KSUN_REF}"
-            if [ -d kernel/KernelSU-Next ]; then
-              echo "KernelSU-Next commit: $(git -C kernel/KernelSU-Next rev-parse --short HEAD)"
-            fi
-            echo "Defconfig: ${DEFCONFIG_NAME}"
-            echo "Root integrated: ${ENABLE_ROOT}"
-            echo "Built by: Mohammed_a21s_Legend (Telegram)"
-            echo "Build Date (UTC): $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-          } > dist/BUILD_INFO.txt
-          ls -lh dist
+            "${MK[@]}" olddefconfig
+            "${MK[@]}" prepare
+          } 2>&1 | tee dist/logs/config.log
+          cp out/.config dist/config
+          kernel/scripts/diffconfig repo/.github/reference/a21s.config out/.config \
+            | tee dist/logs/config.diff
+          for o in KSU KSU_KPROBES_HOOK KPROBES; do
+            grep -qx "CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o is not set"; exit 1; }
+          done
+          ACTUAL=$("${MK[@]}" -s --no-print-directory kernelrelease)
+          echo "release=$ACTUAL" | tee -a dist/logs/provenance.log
+          [ "$ACTUAL" = "$EXPECTED_RELEASE" ] || { echo "::error::Release mismatch: $ACTUAL"; exit 1; }
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+      - name: Build Image
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make -C kernel -j"$(nproc)" O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            Image 2>&1 | tee dist/logs/build.log
+          grep -q ' ksu_' out/System.map || { echo "::error::KernelSU not linked"; exit 1; }
+          cp out/arch/arm64/boot/Image dist/Image
+          sha256sum dist/Image | tee dist/logs/sha256.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: A21s-LOS24-KSUN-${{ inputs.ksun_ref }}-build
-          path: dist/
-          retention-days: 30
+          name: a21s-ksun-${{ github.run_id }}
+          path: |
+            dist/Image
+            dist/config
+            dist/logs/
+          if-no-files-found: warn
