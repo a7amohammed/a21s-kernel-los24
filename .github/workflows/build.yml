@@ -1,4 +1,4 @@
-name: A21s LOS24 KernelSU-Next AUTO
+name: A21s LOS24 KernelSU-Next by Mohammed
 
 # No files needed. Uses .github/reference/a21s.config only if you add it.
 # A successful build does NOT show that the Image boots.
@@ -10,6 +10,10 @@ on:
         description: "KernelSU-Next branch, tag or commit"
         required: true
         default: "aff55cb161b41be6668079b32db9b8609c7640fa"
+      name_tag:
+        description: "Tag shown in uname -r (empty = stock string)"
+        required: false
+        default: "-@Mohammed_a21s_Legend"
       hook_mode:
         description: "manual (patched call sites) or kprobes"
         type: choice
@@ -24,6 +28,9 @@ defaults:
     shell: bash
 
 env:
+  KBUILD_BUILD_USER: Mohammed_a21s_Legend
+  KBUILD_BUILD_HOST: Telegram
+  NAME_TAG: ${{ inputs.name_tag }}
   KERNEL_REPO: LineageOS/android_kernel_samsung_exynos850
   KERNEL_SHORT: e07908db0c4b
   EXPECTED_RELEASE: 4.19.325-ge07908db0c4b
@@ -93,7 +100,7 @@ jobs:
           printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
           sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           # keep the stock release string (no "-dirty" from the edits above)
-          echo "-g$KERNEL_SHORT" > .scmversion
+          if [ -n "$NAME_TAG" ]; then : > .scmversion; else echo "-g$KERNEL_SHORT" > .scmversion; fi
 
       - name: Add manual hooks
         if: inputs.hook_mode == 'manual'
@@ -211,7 +218,7 @@ jobs:
           fi
           CFG=(bash kernel/scripts/config --file out/.config)
           # same release string as the ROM
-          "${CFG[@]}" -e LOCALVERSION_AUTO --set-str LOCALVERSION "" -e SECURITY_SELINUX_DEVELOP
+          "${CFG[@]}" -e LOCALVERSION_AUTO --set-str LOCALVERSION "$NAME_TAG" -e SECURITY_SELINUX_DEVELOP
           if [ "$HOOK_MODE" = manual ]; then
             "${CFG[@]}" -e KSU -e KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK
             WANT="KSU KSU_MANUAL_HOOK"
@@ -230,6 +237,8 @@ jobs:
           for o in $WANT SECURITY_SELINUX_DEVELOP; do
             grep -qx "CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o is not set"; exit 1; }
           done
+          [[ "$NAME_TAG" =~ ^(-[A-Za-z0-9_.@-]{1,30})?$ ]] || { echo "::error::name_tag must look like -@Mohammed_a21s_Legend"; exit 1; }
+          EXPECTED_RELEASE="4.19.325${NAME_TAG:--g$KERNEL_SHORT}"
           ACTUAL=$("${MK[@]}" -s --no-print-directory kernelrelease)
           echo "release=$ACTUAL" | tee -a dist/logs/provenance.log
           [ "$ACTUAL" = "$EXPECTED_RELEASE" ] || { echo "::error::Release mismatch: $ACTUAL"; exit 1; }
