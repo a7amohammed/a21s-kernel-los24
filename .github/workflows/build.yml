@@ -199,7 +199,7 @@ jobs:
             REF=out/base.config
             cp out/.config "$REF"
           fi
-          CFG=(kernel/scripts/config --file out/.config)
+          CFG=(bash kernel/scripts/config --file out/.config)
           # same release string as the ROM
           "${CFG[@]}" -e LOCALVERSION_AUTO --set-str LOCALVERSION "" -e SECURITY_SELINUX_DEVELOP
           if [ "$HOOK_MODE" = manual ]; then
@@ -214,8 +214,8 @@ jobs:
             "${MK[@]}" prepare
           } 2>&1 | tee dist/logs/config.log
           cp out/.config dist/config
-          kernel/scripts/diffconfig "$REF" out/.config \
-            | tee dist/logs/config.diff
+          python3 kernel/scripts/diffconfig "$REF" out/.config \
+            | tee dist/logs/config.diff || echo "::warning::diffconfig failed"
           # needed so that root can run setenforce at runtime
           for o in $WANT SECURITY_SELINUX_DEVELOP; do
             grep -qx "CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o is not set"; exit 1; }
