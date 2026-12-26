@@ -1,6 +1,6 @@
-name: A21s LOS24 KernelSU-Next (manual hooks, raw Image)
+name: A21s LOS24 KernelSU-Next AUTO
 
-# Requires .github/reference/a21s.config = /proc/config.gz from the phone.
+# No files needed. Uses .github/reference/a21s.config only if you add it.
 # A successful build does NOT show that the Image boots.
 
 on:
@@ -9,7 +9,7 @@ on:
       ksu_ref:
         description: "KernelSU-Next branch, tag or commit"
         required: true
-        default: "legacy"
+        default: "aff55cb161b41be6668079b32db9b8609c7640fa"
       hook_mode:
         description: "manual (patched call sites) or kprobes"
         type: choice
@@ -39,11 +39,8 @@ jobs:
           path: repo
           persist-credentials: false
 
-      - name: Check phone config
-        run: |
-          mkdir -p dist/logs
-          test -f repo/.github/reference/a21s.config \
-            || { echo "::error::Add .github/reference/a21s.config"; exit 1; }
+      - name: Prepare
+        run: mkdir -p dist/logs
 
       - name: Install packages
         run: |
@@ -51,6 +48,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential cpio curl flex git jq libssl-dev libelf-dev \
             binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu python3 xz-utils
+
+      - name: Check all links
+        run: |
+          BAD=0
+          for r in "$KERNEL_REPO" KernelSU-Next/KernelSU-Next \
+                   LineageOS/android_device_samsung_a21s \
+                   LineageOS/android_device_samsung_a21s-common; do
+            if git ls-remote --exit-code "https://github.com/$r.git" HEAD >/dev/null
+            then echo "OK   github.com/$r"; else echo "FAIL github.com/$r"; BAD=1; fi
+          done 2>&1 | tee dist/logs/links.log
+          ! grep -q '^FAIL' dist/logs/links.log
 
       - name: Fetch toolchain (same compiler as the ROM)
         run: |
@@ -123,23 +131,58 @@ jobs:
                 r"^[ \t]*error = vfs_fstatat\(dfd, filename, &stat, flag\);",
                 "\tksu_handle_stat(&dfd, &filename, &flag);")
           patch("fs/read_write.c",
-                "extern bool ksu_vfs_read_hook __read_mostly;\nextern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr,\n\t\t\t       size_t *count_ptr);",
+                "extern bool ksu_vfs_read_hook;\nextern void ksu_handle_sys_read(unsigned int fd);",
                 r"^SYSCALL_DEFINE3\(read,[^{]*\{\n",
-                "\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);", after=True)
+                "\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd);", after=True)
+          # lets init see the right init.rc size after KSU injects into it
+          patch("fs/stat.c",
+                "extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);",
+                r"^SYSCALL_DEFINE2\(newfstat,[^\n]*\n\{\n(?:(?!\}).*\n)*?(?=[ \t]*return error;)",
+                "\tksu_handle_newfstat_ret(&fd, &statbuf);", after=True)
+          # volume-down safe mode
+          patch("drivers/input/input.c",
+                "extern bool ksu_input_hook;\nextern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code,\n\t\t\t\t\t int *value);",
+                r"^[ \t]*if \(disposition != INPUT_IGNORE_EVENT && type != EV_SYN\)",
+                "\tif (unlikely(ksu_input_hook))\n\t\tksu_handle_input_handle_event(&type, &code, &value);")
           patch("kernel/reboot.c",
                 "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n\t\t\t\t void __user **arg);",
                 r"^[ \t]*/\* We only trust the superuser with rebooting the system\. \*/",
                 "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);")
           PY
           python3 ../hooks.py | tee ../dist/logs/hooks.log
-          for f in execveat faccessat stat sys_read sys_reboot; do
-            grep -rnE "^[^;=]*int +ksu_handle_$f\(" KernelSU-Next/kernel -A2 \
+          for f in execveat faccessat stat sys_read newfstat_ret input_handle_event sys_reboot; do
+            grep -rnE "^[^;=]*(int|void) +ksu_handle_$f\(" KernelSU-Next/kernel -A2 \
               | tee -a ../dist/logs/hooks.log \
               || { echo "::error::ksu_handle_$f not defined in this KSU ref"; exit 1; }
           done
-          git diff -- fs kernel/reboot.c > ../dist/logs/hooks.patch
+          git diff -- fs drivers/input kernel/reboot.c > ../dist/logs/hooks.patch
 
-      - name: Configure from the phone's config
+      - name: Read defconfig names from the LineageOS device trees
+        run: |
+          mkdir -p dt/device/samsung
+          queue="a21s a21s-common"; seen=""
+          while [ -n "$queue" ]; do
+            set -- $queue; n=$1; shift; queue="$*"
+            case " $seen " in *" $n "*) continue;; esac
+            seen="$seen $n"
+            git clone -q --depth=1 -b lineage-24.0 \
+              "https://github.com/LineageOS/android_device_samsung_$n.git" "dt/device/samsung/$n" || continue
+            dep="dt/device/samsung/$n/lineage.dependencies"
+            if [ -f "$dep" ]; then
+              queue="$queue $(jq -r '.[].repository | select(startswith("android_device_samsung_")) | sub("android_device_samsung_";"")' "$dep" | xargs)"
+            fi
+          done
+          find dt -name 'BoardConfig*.mk' -exec sed -i 's/^include /-include /' {} +
+          printf 'include device/samsung/a21s/BoardConfig.mk\np:\n\t@echo $(TARGET_KERNEL_CONFIG)\n' > dt/q.mk
+          TARGETS=$(make -s --no-print-directory -C dt -f q.mk p | xargs || true)
+          if [ -z "$TARGETS" ]; then
+            TARGETS=exynos850-a21snsxx_defconfig
+            echo "::warning::Could not read device tree, using $TARGETS"
+          fi
+          echo "TARGETS=$TARGETS" >> "$GITHUB_ENV"
+          echo "targets=$TARGETS" | tee -a dist/logs/provenance.log
+
+      - name: Configure
         env:
           HOOK_MODE: ${{ inputs.hook_mode }}
         run: |
@@ -147,8 +190,18 @@ jobs:
           MK=(make -C kernel O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1
               CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-)
           mkdir -p out
-          cp repo/.github/reference/a21s.config out/.config
+          REF=repo/.github/reference/a21s.config
+          if [ -s "$REF" ]; then
+            cp "$REF" out/.config
+          else
+            read -ra T <<< "$TARGETS"
+            "${MK[@]}" "${T[@]}" 2>&1 | tee dist/logs/defconfig.log
+            REF=out/base.config
+            cp out/.config "$REF"
+          fi
           CFG=(kernel/scripts/config --file out/.config)
+          # same release string as the ROM
+          "${CFG[@]}" -e LOCALVERSION_AUTO --set-str LOCALVERSION "" -e SECURITY_SELINUX_DEVELOP
           if [ "$HOOK_MODE" = manual ]; then
             "${CFG[@]}" -e KSU -e KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK
             WANT="KSU KSU_MANUAL_HOOK"
@@ -161,7 +214,7 @@ jobs:
             "${MK[@]}" prepare
           } 2>&1 | tee dist/logs/config.log
           cp out/.config dist/config
-          kernel/scripts/diffconfig repo/.github/reference/a21s.config out/.config \
+          kernel/scripts/diffconfig "$REF" out/.config \
             | tee dist/logs/config.diff
           # needed so that root can run setenforce at runtime
           for o in $WANT SECURITY_SELINUX_DEVELOP; do
@@ -184,7 +237,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: a21s-ksun-${{ github.run_id }}
+          name: a21s-ksun-auto-${{ github.run_id }}
           path: |
             dist/Image
             dist/config
