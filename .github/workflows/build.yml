@@ -1,4 +1,4 @@
-name: A21s LOS24 KernelSU-Next (kprobes, raw Image)
+name: A21s LOS24 KernelSU-Next (manual hooks, raw Image)
 
 # Requires .github/reference/a21s.config = /proc/config.gz from the phone.
 # A successful build does NOT show that the Image boots.
@@ -10,6 +10,11 @@ on:
         description: "KernelSU-Next branch, tag or commit"
         required: true
         default: "legacy"
+      hook_mode:
+        description: "manual (patched call sites) or kprobes"
+        type: choice
+        options: [manual, kprobes]
+        default: manual
 
 permissions:
   contents: read
@@ -82,14 +87,75 @@ jobs:
           # keep the stock release string (no "-dirty" from the edits above)
           echo "-g$KERNEL_SHORT" > .scmversion
 
+      - name: Add manual hooks
+        if: inputs.hook_mode == 'manual'
+        run: |
+          cd kernel
+          cat > ../hooks.py <<'PY'
+          import re, sys
+
+          def patch(path, decl, anchor, call, after=False):
+              src = open(path).read()
+              hits = list(re.finditer(anchor, src, re.M))
+              if not hits:
+                  sys.exit(f"::error::{path}: anchor not found: {anchor}")
+              block = f"#ifdef CONFIG_KSU\n{call}\n#endif\n"
+              for m in reversed(hits):
+                  i = m.end() if after else m.start()
+                  src = src[:i] + block + src[i:]
+              # declaration goes after the last #include at the top of the file
+              last = list(re.finditer(r"^#include .*\n", src[:src.find("SYSCALL_DEFINE")], re.M))[-1].end()
+              src = src[:last] + f"\n#ifdef CONFIG_KSU\n{decl}\n#endif\n" + src[last:]
+              open(path, "w").write(src)
+              print(f"{path}: {len(hits)} hook(s)")
+
+          # do_execveat_common covers execve, execveat and 32-bit exec
+          patch("fs/exec.c",
+                "struct filename;\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t       void *argv, void *envp, int *flags);",
+                r"^[ \t]*return __do_execve_file\(fd, filename, argv, envp, flags, NULL\);",
+                "\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);")
+          patch("fs/open.c",
+                "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n\t\t\t\tint *mode, int *flags);",
+                r"^SYSCALL_DEFINE3\(faccessat,[^{]*\{\n",
+                "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);", after=True)
+          patch("fs/stat.c",
+                "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n\t\t\t   int *flags);",
+                r"^[ \t]*error = vfs_fstatat\(dfd, filename, &stat, flag\);",
+                "\tksu_handle_stat(&dfd, &filename, &flag);")
+          patch("fs/read_write.c",
+                "extern bool ksu_vfs_read_hook __read_mostly;\nextern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr,\n\t\t\t       size_t *count_ptr);",
+                r"^SYSCALL_DEFINE3\(read,[^{]*\{\n",
+                "\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);", after=True)
+          patch("kernel/reboot.c",
+                "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n\t\t\t\t void __user **arg);",
+                r"^[ \t]*/\* We only trust the superuser with rebooting the system\. \*/",
+                "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);")
+          PY
+          python3 ../hooks.py | tee ../dist/logs/hooks.log
+          for f in execveat faccessat stat sys_read sys_reboot; do
+            grep -rnE "^[^;=]*int +ksu_handle_$f\(" KernelSU-Next/kernel -A2 \
+              | tee -a ../dist/logs/hooks.log \
+              || { echo "::error::ksu_handle_$f not defined in this KSU ref"; exit 1; }
+          done
+          git diff -- fs kernel/reboot.c > ../dist/logs/hooks.patch
+
       - name: Configure from the phone's config
+        env:
+          HOOK_MODE: ${{ inputs.hook_mode }}
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           MK=(make -C kernel O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1
               CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-)
           mkdir -p out
           cp repo/.github/reference/a21s.config out/.config
-          kernel/scripts/config --file out/.config -e KSU -e KSU_KPROBES_HOOK
+          CFG=(kernel/scripts/config --file out/.config)
+          if [ "$HOOK_MODE" = manual ]; then
+            "${CFG[@]}" -e KSU -e KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK
+            WANT="KSU KSU_MANUAL_HOOK"
+          else
+            "${CFG[@]}" -e KSU -d KSU_MANUAL_HOOK -e KSU_KPROBES_HOOK
+            WANT="KSU KSU_KPROBES_HOOK KPROBES"
+          fi
           {
             "${MK[@]}" olddefconfig
             "${MK[@]}" prepare
@@ -97,7 +163,8 @@ jobs:
           cp out/.config dist/config
           kernel/scripts/diffconfig repo/.github/reference/a21s.config out/.config \
             | tee dist/logs/config.diff
-          for o in KSU KSU_KPROBES_HOOK KPROBES; do
+          # needed so that root can run setenforce at runtime
+          for o in $WANT SECURITY_SELINUX_DEVELOP; do
             grep -qx "CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o is not set"; exit 1; }
           done
           ACTUAL=$("${MK[@]}" -s --no-print-directory kernelrelease)
