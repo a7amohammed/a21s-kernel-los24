@@ -1,0 +1,56 @@
+name: A21s 5.10 experiment (build only, DO NOT FLASH)
+
+on:
+  workflow_dispatch:
+
+# third-party build script: give it no token permissions
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex build-essential libssl-dev libelf-dev python3 perl cpio tar gzip \
+            git git-lfs curl xz-utils
+
+      - name: Clone WolfKernel
+        run: |
+          git clone --depth=1 --recurse-submodules --shallow-submodules \
+            https://github.com/XhakaTK/WolfKernel-a21s-5.10-port-exynos3830.git wolf
+          mkdir -p dist
+          git -C wolf rev-parse HEAD | tee dist/commit.txt
+
+      - name: Build
+        working-directory: wolf
+        run: bash ./build_kernel.sh 2>&1 | tee ../dist/build.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          [ -f dist/build.log ] && grep -n -m15 -B4 -A4 -E "error:|undefined (symbol|reference)|\*\*\* |No such file" dist/build.log || tail -n 80 dist/build.log || true
+
+      - name: Collect output
+        if: success()
+        run: |
+          IMG=$(find wolf -path '*arch/arm64/boot/Image' -type f | head -n1)
+          test -n "$IMG" || { echo "::error::Image not found"; exit 1; }
+          cp "$IMG" dist/Image-5.10-DO-NOT-FLASH
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: a21s-510-experiment
+          path: dist/
+          if-no-files-found: warn
