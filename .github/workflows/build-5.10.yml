@@ -23,18 +23,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex build-essential libssl-dev libelf-dev python3 perl cpio tar gzip \
-            git git-lfs curl xz-utils
+            git curl xz-utils gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Clone WolfKernel
+      - name: Clone HykeKernel
+        env:
+          GIT_TERMINAL_PROMPT: "0"
         run: |
-          git clone --depth=1 --recurse-submodules --shallow-submodules \
-            https://github.com/XhakaTK/WolfKernel-a21s-5.10-port-exynos3830.git wolf
+          git clone --depth=1 https://github.com/rakesha2249-gif/HykeKernel-A21s.git hyke
           mkdir -p dist
-          git -C wolf rev-parse HEAD | tee dist/commit.txt
+          git -C hyke rev-parse HEAD | tee dist/commit.txt
 
       - name: Build
-        working-directory: wolf
-        run: bash ./build_kernel.sh 2>&1 | tee ../dist/build.log
+        working-directory: hyke
+        run: |
+          MK=(make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-)
+          {
+            "${MK[@]}" exynos850-a21snsxx_defconfig
+            "${MK[@]}" olddefconfig
+            "${MK[@]}" -j"$(nproc)" Image
+          } 2>&1 | tee ../dist/build.log
 
       - name: Show errors
         if: failure()
@@ -44,7 +51,7 @@ jobs:
       - name: Collect output
         if: success()
         run: |
-          IMG=$(find wolf -path '*arch/arm64/boot/Image' -type f | head -n1)
+          IMG=$(find hyke -path '*arch/arm64/boot/Image' -type f | head -n1)
           test -n "$IMG" || { echo "::error::Image not found"; exit 1; }
           cp "$IMG" dist/Image-5.10-DO-NOT-FLASH
 
